@@ -27,7 +27,8 @@ namespace Logship.Agent.DeviceIdentifier.Formatter
                     sb.Append(": ");
                     sb.Append(value.Value);
                 }
-                byte[] hashBytes = SHA3_512.HashData(Encoding.UTF8.GetBytes(sb.ToString()));
+                var bytes = Encoding.UTF8.GetBytes(sb.ToString());
+                byte[] hashBytes = SHA3_512.IsSupported ? SHA3_512.HashData(bytes) : SHA512.HashData(bytes);
                 return Convert.ToHexString(hashBytes);
             }
 

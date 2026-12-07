@@ -31,6 +31,7 @@ namespace Logship.Agent.Core.Events
         private string? accessToken;
         private DateTime? refreshAt;
         private string? refreshToken;
+        private bool approvalAnnounced;
 
         public OutputAuthenticator(IOptions<OutputConfiguration> config, ITokenStorage tokenStorage, IHttpClientFactory httpClient, ILogger<OutputAuthenticator> logger)
         {
@@ -122,14 +123,15 @@ namespace Logship.Agent.Core.Events
                             try
                             {
                                 using var result = await client.SendAsync(request, token);
-                                // Handle 401 with new refresh token
+                                // The backend refuses with 401, or 403 when the credential authenticated. A refusal carrying
+                                // a refresh token is an agent that is registered and waiting for approval.
                                 if (!result.IsSuccessStatusCode)
                                 {
-                                    if (result.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+                                    if (result.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
                                     {
                                         var responseBody = await result.Content.ReadAsStringAsync(token);
 
-                                        // Try to extract a refresh token from the 401 response body
+                                        // Try to extract a refresh token from the refusal's response body
                                         if (false == string.IsNullOrWhiteSpace(responseBody))
                                         {
                                             var unauthorizedContent = System.Text.Json.JsonSerializer.Deserialize(responseBody, ModelSourceGenerationContext.Default.AgentRefreshResponseModel);
@@ -139,7 +141,12 @@ namespace Logship.Agent.Core.Events
                                                 await this.tokenStorage.StoreTokenAsync(unauthorizedContent.RefreshToken, token);
                                                 this.refreshToken = unauthorizedContent.RefreshToken;
                                                 this.accessToken = null;
-                                                AuthenticatorLog.DeviceIdentifier(logger, this.deviceId);
+                                                if (false == this.approvalAnnounced)
+                                                {
+                                                    this.approvalAnnounced = true;
+                                                    AuthenticatorLog.AwaitingApproval(logger, this.accountId, this.deviceId);
+                                                }
+
                                                 await Task.Delay(15_000, token);
                                                 continue;
                                             }
@@ -152,6 +159,12 @@ namespace Logship.Agent.Core.Events
                                             this.refreshToken = this.configuredCredential;
                                             continue;
                                         }
+
+                                        if (await this.TryDiscardSavedCredentialAsync(token))
+                                        {
+                                            continue;
+                                        }
+
                                         AuthenticatorLog.CredentialRejected(logger);
                                         this.accessToken = null;
                                         await Task.Delay(15_000, token);
@@ -238,6 +251,34 @@ namespace Logship.Agent.Core.Events
                 && Guid.TryParse(Claim(previous, "AgentId"), out var previousAgent) && previousAgent == agent;
         }
 
+        private async Task<bool> TryDiscardSavedCredentialAsync(CancellationToken token)
+        {
+            var handler = new JwtSecurityTokenHandler();
+            if (this.refreshToken is null || this.refreshToken == this.configuredCredential || !handler.CanReadToken(this.refreshToken))
+            {
+                return false;
+            }
+
+            var saved = handler.ReadJwtToken(this.refreshToken);
+            if (saved.ValidTo != DateTime.MinValue && saved.ValidTo <= DateTime.UtcNow)
+            {
+                AuthenticatorLog.ExpiredCredentialDiscarded(logger);
+            }
+            else if (Guid.TryParse(saved.Claims.FirstOrDefault(c => c.Type == "AccountId")?.Value, out var account) && account != this.accountId)
+            {
+                AuthenticatorLog.OtherAccountCredentialDiscarded(logger, account, this.accountId);
+            }
+            else
+            {
+                return false;
+            }
+
+            await this.tokenStorage.DeleteTokenAsync(token);
+            this.refreshToken = string.IsNullOrWhiteSpace(this.configuredCredential) ? null : this.configuredCredential;
+            this.accessToken = null;
+            return true;
+        }
+
         public async Task Invalidate(CancellationToken token)
         {
             try
@@ -291,14 +332,20 @@ namespace Logship.Agent.Core.Events
         [LoggerMessage(LogLevel.Warning, "No access token resolved. Agent requires permissions for upload.")]
         public static partial void NoAccessToken(ILogger logger);
 
-        [LoggerMessage(LogLevel.Information, "Using device identifier: {deviceId}")]
-        public static partial void DeviceIdentifier(ILogger logger, string deviceId);
+        [LoggerMessage(LogLevel.Warning, "Registered with account {accountId} and waiting for approval. Device verification ID: {deviceId}")]
+        public static partial void AwaitingApproval(ILogger logger, Guid accountId, string deviceId);
 
         [LoggerMessage(LogLevel.Information, "Received new refresh token. Attempting to refresh with it.")]
         public static partial void RefreshingWithNewToken(ILogger logger);
 
         [LoggerMessage(LogLevel.Warning, "Agent credential rejected. Check expiry and revocation before re-enrolling.")]
         public static partial void CredentialRejected(ILogger logger);
+
+        [LoggerMessage(LogLevel.Warning, "The saved agent credential expired and was rejected. Discarding it and enrolling again.")]
+        public static partial void ExpiredCredentialDiscarded(ILogger logger);
+
+        [LoggerMessage(LogLevel.Warning, "The saved agent credential belongs to account {savedAccount}, not the configured account {configuredAccount}, and was rejected. Discarding it and enrolling again.")]
+        public static partial void OtherAccountCredentialDiscarded(ILogger logger, Guid savedAccount, Guid configuredAccount);
 
         [LoggerMessage(LogLevel.Information, "Device verification ID: {deviceId}")]
         public static partial void DeviceVerificationId(ILogger logger, string deviceId);
