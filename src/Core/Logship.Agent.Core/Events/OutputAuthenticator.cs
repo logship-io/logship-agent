@@ -338,7 +338,7 @@ namespace Logship.Agent.Core.Events
         [LoggerMessage(LogLevel.Information, "Received new refresh token. Attempting to refresh with it.")]
         public static partial void RefreshingWithNewToken(ILogger logger);
 
-        [LoggerMessage(LogLevel.Warning, "Agent credential rejected. Check expiry and revocation before re-enrolling.")]
+        [LoggerMessage(LogLevel.Warning, "Agent credential rejected; retrying. If the agent was revoked or deleted, stop it, delete the refresh-token file in Output.dataPath, and start it to enroll again.")]
         public static partial void CredentialRejected(ILogger logger);
 
         [LoggerMessage(LogLevel.Warning, "The saved agent credential expired and was rejected. Discarding it and enrolling again.")]
